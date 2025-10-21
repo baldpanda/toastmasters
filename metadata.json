@@ -1,0 +1,7 @@
+{
+  "name": "Copy of Toastmaster Table Topics Coach",
+  "description": "An AI-powered application to help you practice and improve your Toastmasters Table Topics skills. Generate random topics, deliver your speech, and receive instant, constructive feedback from Gemini.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
