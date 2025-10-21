@@ -1,6 +1,5 @@
 
-import React, { useState, useRef, useCallback } from 'react';
-// Fix: Removed unused and non-exported type 'LiveSession'.
+import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
 import { generateTableTopic } from './services/geminiService';
 import { decode, decodeAudioData, createPcmBlob } from './utils/audio';
@@ -34,52 +33,89 @@ export default function App() {
     const [feedbackTranscript, setFeedbackTranscript] = useState<string>('');
     const [error, setError] = useState<string>('');
 
-    // Fix: Replaced non-exported 'LiveSession' with 'any'.
     const sessionPromiseRef = useRef<Promise<any> | null>(null);
     const audioContextRef = useRef<AudioContext | null>(null);
     const outputAudioContextRef = useRef<AudioContext | null>(null);
     const scriptProcessorRef = useRef<ScriptProcessorNode | null>(null);
     const mediaStreamSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+    const mediaStreamRef = useRef<MediaStream | null>(null);
     const nextAudioStartTimeRef = useRef<number>(0);
     const audioSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+    const turnCompleteRef = useRef<boolean>(false);
+    const statusRef = useRef<AppStatus>(status);
 
-    const handleGenerateTopic = async () => {
-        setStatus('generating_topic');
-        const newTopic = await generateTableTopic();
-        setTopic(newTopic);
-        setStatus('topic_ready');
+    useEffect(() => {
+        statusRef.current = status;
+    }, [status]);
+
+    const setAppStatus = (newStatus: AppStatus) => {
+        console.log(`App status changing from '${statusRef.current}' to '${newStatus}'`);
+        setStatus(newStatus);
     };
 
-    const cleanupAudio = useCallback(() => {
-        if (scriptProcessorRef.current && audioContextRef.current) {
+
+    const handleGenerateTopic = async () => {
+        setAppStatus('generating_topic');
+        const newTopic = await generateTableTopic();
+        setTopic(newTopic);
+        setAppStatus('topic_ready');
+    };
+
+    const cleanupAudio = useCallback(async (closeSession = true) => {
+        console.log("Running cleanup...");
+        if (scriptProcessorRef.current) {
             scriptProcessorRef.current.disconnect();
             scriptProcessorRef.current = null;
+             console.log("Script processor disconnected.");
         }
         if (mediaStreamSourceRef.current) {
             mediaStreamSourceRef.current.disconnect();
             mediaStreamSourceRef.current = null;
+            console.log("Media stream source disconnected.");
+        }
+        if (mediaStreamRef.current) {
+            mediaStreamRef.current.getTracks().forEach(track => track.stop());
+            mediaStreamRef.current = null;
+            console.log("Media stream stopped.");
         }
         
         audioSourcesRef.current.forEach(source => source.stop());
         audioSourcesRef.current.clear();
+        console.log("Cleared pending audio sources.");
 
         nextAudioStartTimeRef.current = 0;
+
+        if (closeSession && sessionPromiseRef.current) {
+            console.log("Closing Gemini Live session.");
+            try {
+                const session = await sessionPromiseRef.current;
+                session.close();
+                console.log("Session closed successfully.");
+            } catch(e) {
+                console.error("Error closing session:", e);
+            } finally {
+                sessionPromiseRef.current = null;
+            }
+        }
 
     }, []);
 
     const handleStartSpeech = async () => {
         if (!process.env.API_KEY) {
             setError("API_KEY environment variable not set.");
-            setStatus('error');
+            setAppStatus('error');
             return;
         }
 
-        setStatus('recording');
+        await cleanupAudio(true); // Full cleanup before starting
+        setAppStatus('recording');
         setUserTranscript('');
         setFeedbackTranscript('');
+        turnCompleteRef.current = false;
 
         try {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            mediaStreamRef.current = stream;
             audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
             outputAudioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
 
@@ -98,35 +134,40 @@ export default function App() {
                 },
                 callbacks: {
                     onopen: () => {
-                        const source = audioContextRef.current!.createMediaStreamSource(stream);
+                        console.log("Gemini Live session opened.");
+                        if (!audioContextRef.current || !mediaStreamRef.current) return;
+                        const source = audioContextRef.current.createMediaStreamSource(mediaStreamRef.current);
                         mediaStreamSourceRef.current = source;
-                        const scriptProcessor = audioContextRef.current!.createScriptProcessor(4096, 1, 1);
+                        const scriptProcessor = audioContextRef.current.createScriptProcessor(4096, 1, 1);
                         scriptProcessorRef.current = scriptProcessor;
 
                         scriptProcessor.onaudioprocess = (audioProcessingEvent) => {
                             const inputData = audioProcessingEvent.inputBuffer.getChannelData(0);
                             const pcmBlob = createPcmBlob(inputData);
-                            // Fix: Adhered to Gemini API guidelines by removing the conditional check around sending real-time input.
-                            // The session promise is guaranteed to be available in this callback.
-                            sessionPromiseRef.current!.then((session) => {
+                            sessionPromiseRef.current?.then((session) => {
                                 session.sendRealtimeInput({ media: pcmBlob });
                             });
                         };
                         source.connect(scriptProcessor);
-                        scriptProcessor.connect(audioContextRef.current!.destination);
+                        scriptProcessor.connect(audioContextRef.current.destination);
                     },
                     onmessage: async (message: LiveServerMessage) => {
                         if (message.serverContent?.inputTranscription) {
-                            currentInput += message.serverContent.inputTranscription.text;
+                            const text = message.serverContent.inputTranscription.text;
+                             console.log(`Received input transcript part: "${text}"`);
+                            currentInput += text;
                             setUserTranscript(currentInput);
                         }
                         if (message.serverContent?.outputTranscription) {
-                            currentOutput += message.serverContent.outputTranscription.text;
+                            const text = message.serverContent.outputTranscription.text;
+                            console.log(`Received output transcript part: "${text}"`);
+                            currentOutput += text;
                             setFeedbackTranscript(currentOutput);
                         }
 
                         const audioData = message.serverContent?.modelTurn?.parts[0]?.inlineData?.data;
                         if (audioData && outputAudioContextRef.current) {
+                            console.log("Received output audio chunk.");
                             const audioBuffer = await decodeAudioData(
                                 decode(audioData),
                                 outputAudioContextRef.current,
@@ -145,31 +186,30 @@ export default function App() {
                             audioSourcesRef.current.add(source);
                             source.onended = () => {
                                 audioSourcesRef.current.delete(source);
-                                if (audioSourcesRef.current.size === 0) {
-                                    setStatus('review_ready');
+                                if (turnCompleteRef.current && audioSourcesRef.current.size === 0) {
+                                    console.log("All audio played and turn is complete.");
+                                    setAppStatus('review_ready');
                                 }
                             };
                         }
 
                         if(message.serverContent?.turnComplete) {
-                            // The turn is complete, but audio might still be playing.
-                            // The status change is handled by the audio source onended event.
+                            console.log("Received turn complete signal from server.");
+                            turnCompleteRef.current = true;
+                            if (audioSourcesRef.current.size === 0) {
+                                console.log("Turn is complete and no audio is playing.");
+                                setAppStatus('review_ready');
+                            }
                         }
                     },
                     onclose: () => {
-                        cleanupAudio();
-                        if (stream) {
-                            stream.getTracks().forEach(track => track.stop());
-                        }
+                       console.log("Gemini Live session closed by server.");
                     },
                     onerror: (e) => {
                         console.error('Gemini Live API Error:', e);
                         setError('An error occurred with the AI connection.');
-                        setStatus('error');
-                        cleanupAudio();
-                         if (stream) {
-                            stream.getTracks().forEach(track => track.stop());
-                        }
+                        setAppStatus('error');
+                        cleanupAudio(true);
                     }
                 }
             });
@@ -177,28 +217,25 @@ export default function App() {
         } catch (err) {
             console.error('Error starting speech:', err);
             setError('Could not access microphone. Please check your permissions.');
-            setStatus('error');
+            setAppStatus('error');
         }
     };
 
-    const handleStopSpeech = async () => {
-        setStatus('processing_review');
-        if (sessionPromiseRef.current) {
-            const session = await sessionPromiseRef.current;
-            session.close();
-            // Fix: Adhered to Gemini API guidelines by not nullifying the session promise ref,
-            // which simplifies logic in the `onaudioprocess` callback.
-        }
-        cleanupAudio();
+    const handleStopSpeech = () => {
+        setAppStatus('processing_review');
+        console.log("User stopped speech. Stopping microphone input, waiting for evaluation.");
+        
+        // Stop sending audio, but keep the session open to receive the evaluation
+        cleanupAudio(false);
     };
 
     const handleReset = () => {
-        setStatus('idle');
+        setAppStatus('idle');
         setTopic('');
         setUserTranscript('');
         setFeedbackTranscript('');
         setError('');
-        cleanupAudio();
+        cleanupAudio(true);
     };
 
     return (
@@ -288,7 +325,6 @@ export default function App() {
                     )}
                     
                     {/* Reset Button */}
-                    {/* Fix: Removed redundant 'status !== "idle"' check which was causing a TypeScript error. */}
                     { (status === 'review_ready' || status === 'error' || status === 'topic_ready') && (
                          <div className="text-center pt-4">
                             <button onClick={handleReset} className="bg-gray-600 hover:bg-gray-500 text-white font-bold py-3 px-6 rounded-lg transition duration-300 ease-in-out">
