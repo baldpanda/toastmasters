@@ -1,8 +1,7 @@
-
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { GoogleGenAI, LiveServerMessage, Modality } from "@google/genai";
-import { generateTableTopic } from './services/geminiService';
-import { decode, decodeAudioData, createPcmBlob } from './utils/audio';
+import { generateTableTopic, getSpeechEvaluation } from './services/geminiService';
+import { createPcmBlob } from './utils/audio';
 
 type AppStatus = 'idle' | 'generating_topic' | 'topic_ready' | 'recording' | 'processing_review' | 'review_ready' | 'error';
 
@@ -35,24 +34,15 @@ export default function App() {
 
     const sessionPromiseRef = useRef<Promise<any> | null>(null);
     const audioContextRef = useRef<AudioContext | null>(null);
-    const outputAudioContextRef = useRef<AudioContext | null>(null);
     const scriptProcessorRef = useRef<ScriptProcessorNode | null>(null);
     const mediaStreamSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
     const mediaStreamRef = useRef<MediaStream | null>(null);
-    const nextAudioStartTimeRef = useRef<number>(0);
-    const audioSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
-    const turnCompleteRef = useRef<boolean>(false);
-    const statusRef = useRef<AppStatus>(status);
-
-    useEffect(() => {
-        statusRef.current = status;
-    }, [status]);
+    const userTranscriptRef = useRef<string>('');
 
     const setAppStatus = (newStatus: AppStatus) => {
-        console.log(`App status changing from '${statusRef.current}' to '${newStatus}'`);
+        console.log(`App status changing to '${newStatus}'`);
         setStatus(newStatus);
     };
-
 
     const handleGenerateTopic = async () => {
         setAppStatus('generating_topic');
@@ -60,44 +50,36 @@ export default function App() {
         setTopic(newTopic);
         setAppStatus('topic_ready');
     };
-
-    const cleanupAudio = useCallback(async (closeSession = true) => {
-        console.log("Running cleanup...");
-        if (scriptProcessorRef.current) {
-            scriptProcessorRef.current.disconnect();
-            scriptProcessorRef.current = null;
-             console.log("Script processor disconnected.");
+    
+    const cleanupInputResources = useCallback(() => {
+        console.log("Cleaning up input audio resources...");
+        scriptProcessorRef.current?.disconnect();
+        mediaStreamSourceRef.current?.disconnect();
+        mediaStreamRef.current?.getTracks().forEach(track => track.stop());
+        if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+             audioContextRef.current.close().then(() => console.log("Input audio context closed."));
         }
-        if (mediaStreamSourceRef.current) {
-            mediaStreamSourceRef.current.disconnect();
-            mediaStreamSourceRef.current = null;
-            console.log("Media stream source disconnected.");
-        }
-        if (mediaStreamRef.current) {
-            mediaStreamRef.current.getTracks().forEach(track => track.stop());
-            mediaStreamRef.current = null;
-            console.log("Media stream stopped.");
-        }
-        
-        audioSourcesRef.current.forEach(source => source.stop());
-        audioSourcesRef.current.clear();
-        console.log("Cleared pending audio sources.");
+        scriptProcessorRef.current = null;
+        mediaStreamSourceRef.current = null;
+        mediaStreamRef.current = null;
+        audioContextRef.current = null;
+    }, []);
 
-        nextAudioStartTimeRef.current = 0;
-
-        if (closeSession && sessionPromiseRef.current) {
+    const cleanupSession = useCallback(async () => {
+        if (sessionPromiseRef.current) {
             console.log("Closing Gemini Live session.");
             try {
                 const session = await sessionPromiseRef.current;
-                session.close();
-                console.log("Session closed successfully.");
+                if (session) {
+                   session.close();
+                   console.log("Session closed successfully.");
+                }
             } catch(e) {
                 console.error("Error closing session:", e);
             } finally {
                 sessionPromiseRef.current = null;
             }
         }
-
     }, []);
 
     const handleStartSpeech = async () => {
@@ -107,34 +89,27 @@ export default function App() {
             return;
         }
 
-        await cleanupAudio(true); // Full cleanup before starting
+        await handleReset();
+        
         setAppStatus('recording');
-        setUserTranscript('');
-        setFeedbackTranscript('');
-        turnCompleteRef.current = false;
-
+        
         try {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             mediaStreamRef.current = stream;
             audioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
-            outputAudioContextRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
-
+            
             const ai = new GoogleGenAI({ apiKey: process.env.API_KEY });
-
-            let currentInput = "";
-            let currentOutput = "";
 
             sessionPromiseRef.current = ai.live.connect({
                 model: 'gemini-2.5-flash-native-audio-preview-09-2025',
                 config: {
                     responseModalities: [Modality.AUDIO],
                     inputAudioTranscription: {},
-                    outputAudioTranscription: {},
-                    systemInstruction: `You are an expert Toastmasters evaluator providing feedback on a Table Topics speech. The topic is: "${topic}". After the user finishes speaking, provide a comprehensive evaluation covering their speech structure (opening, body, conclusion), clarity, vocal variety, pacing, and use of filler words. Wait for the user to finish speaking before you start your evaluation. Keep your feedback concise and under 1 minute.`,
+                    systemInstruction: `The user is delivering a short speech for a Toastmasters table topic. Your only task is to accurately transcribe their speech in real-time. Do not respond, comment, or generate any audio output.`,
                 },
                 callbacks: {
                     onopen: () => {
-                        console.log("Gemini Live session opened.");
+                        console.log("Gemini Live session opened for transcription.");
                         if (!audioContextRef.current || !mediaStreamRef.current) return;
                         const source = audioContextRef.current.createMediaStreamSource(mediaStreamRef.current);
                         mediaStreamSourceRef.current = source;
@@ -151,65 +126,23 @@ export default function App() {
                         source.connect(scriptProcessor);
                         scriptProcessor.connect(audioContextRef.current.destination);
                     },
-                    onmessage: async (message: LiveServerMessage) => {
+                    onmessage: (message: LiveServerMessage) => {
                         if (message.serverContent?.inputTranscription) {
                             const text = message.serverContent.inputTranscription.text;
-                             console.log(`Received input transcript part: "${text}"`);
-                            currentInput += text;
-                            setUserTranscript(currentInput);
+                            userTranscriptRef.current += text;
+                            setUserTranscript(userTranscriptRef.current);
                         }
-                        if (message.serverContent?.outputTranscription) {
-                            const text = message.serverContent.outputTranscription.text;
-                            console.log(`Received output transcript part: "${text}"`);
-                            currentOutput += text;
-                            setFeedbackTranscript(currentOutput);
-                        }
-
-                        const audioData = message.serverContent?.modelTurn?.parts[0]?.inlineData?.data;
-                        if (audioData && outputAudioContextRef.current) {
-                            console.log("Received output audio chunk.");
-                            const audioBuffer = await decodeAudioData(
-                                decode(audioData),
-                                outputAudioContextRef.current,
-                                24000,
-                                1
-                            );
-                            const source = outputAudioContextRef.current.createBufferSource();
-                            source.buffer = audioBuffer;
-                            source.connect(outputAudioContextRef.current.destination);
-                            
-                            const currentTime = outputAudioContextRef.current.currentTime;
-                            nextAudioStartTimeRef.current = Math.max(nextAudioStartTimeRef.current, currentTime);
-
-                            source.start(nextAudioStartTimeRef.current);
-                            nextAudioStartTimeRef.current += audioBuffer.duration;
-                            audioSourcesRef.current.add(source);
-                            source.onended = () => {
-                                audioSourcesRef.current.delete(source);
-                                if (turnCompleteRef.current && audioSourcesRef.current.size === 0) {
-                                    console.log("All audio played and turn is complete.");
-                                    setAppStatus('review_ready');
-                                }
-                            };
-                        }
-
-                        if(message.serverContent?.turnComplete) {
-                            console.log("Received turn complete signal from server.");
-                            turnCompleteRef.current = true;
-                            if (audioSourcesRef.current.size === 0) {
-                                console.log("Turn is complete and no audio is playing.");
-                                setAppStatus('review_ready');
-                            }
-                        }
+                        // Explicitly ignore any audio or other outputs during transcription phase
                     },
                     onclose: () => {
-                       console.log("Gemini Live session closed by server.");
+                       console.log("Gemini Live transcription session closed by server.");
                     },
                     onerror: (e) => {
                         console.error('Gemini Live API Error:', e);
                         setError('An error occurred with the AI connection.');
                         setAppStatus('error');
-                        cleanupAudio(true);
+                        cleanupInputResources();
+                        cleanupSession();
                     }
                 }
             });
@@ -221,22 +154,38 @@ export default function App() {
         }
     };
 
-    const handleStopSpeech = () => {
+    const handleStopSpeech = async () => {
         setAppStatus('processing_review');
-        console.log("User stopped speech. Stopping microphone input, waiting for evaluation.");
+        console.log("User stopped speech. Cleaning up transcription session.");
+        cleanupInputResources();
+        await cleanupSession();
+
+        console.log("Getting AI evaluation for the transcript.");
+        const evaluationText = await getSpeechEvaluation(topic, userTranscriptRef.current);
+        setFeedbackTranscript(evaluationText);
         
-        // Stop sending audio, but keep the session open to receive the evaluation
-        cleanupAudio(false);
+        setAppStatus('review_ready');
     };
 
-    const handleReset = () => {
+    const handleReset = useCallback(async () => {
         setAppStatus('idle');
         setTopic('');
         setUserTranscript('');
+        userTranscriptRef.current = '';
         setFeedbackTranscript('');
         setError('');
-        cleanupAudio(true);
-    };
+        cleanupInputResources();
+        await cleanupSession();
+    }, [cleanupInputResources, cleanupSession]);
+
+    useEffect(() => {
+      // Cleanup on component unmount
+      return () => {
+        console.log("Component unmounting. Cleaning up all resources.");
+        cleanupInputResources();
+        cleanupSession();
+      }
+    }, [cleanupInputResources, cleanupSession]);
 
     return (
         <div className="min-h-screen bg-gray-900 text-gray-100 flex flex-col items-center p-4 sm:p-6 font-sans">
@@ -260,18 +209,16 @@ export default function App() {
                             <span className="flex items-center justify-center w-8 h-8 rounded-full bg-cyan-500 text-gray-900 font-bold mr-3">1</span>
                             Generate a Topic
                         </h3>
-                        {status === 'idle' && (
-                             <button onClick={handleGenerateTopic} className="w-full bg-cyan-600 hover:bg-cyan-500 text-white font-bold py-3 px-4 rounded-lg transition duration-300 ease-in-out transform hover:scale-105">
-                                Get New Topic
+                        {status !== 'recording' && status !== 'processing_review' && (
+                             <button onClick={handleGenerateTopic} disabled={status === 'generating_topic'} className="w-full bg-cyan-600 hover:bg-cyan-500 text-white font-bold py-3 px-4 rounded-lg transition duration-300 ease-in-out transform hover:scale-105 disabled:bg-gray-600 disabled:cursor-not-allowed">
+                                {status === 'generating_topic' ? (
+                                    <span className="flex items-center justify-center"><SpinnerIcon /> <span className="ml-2">Generating...</span></span>
+                                ) : (
+                                    'Get New Topic'
+                                )}
                             </button>
                         )}
-                         {status === 'generating_topic' && (
-                            <div className="w-full bg-gray-700 text-gray-400 font-bold py-3 px-4 rounded-lg flex items-center justify-center">
-                                <SpinnerIcon />
-                                <span className="ml-2">Generating...</span>
-                            </div>
-                        )}
-                        {topic && (status === 'topic_ready' || status === 'recording' || status === 'processing_review' || status === 'review_ready') && (
+                        {topic && (
                             <div className="mt-4 p-4 bg-gray-900/50 rounded-lg">
                                 <p className="text-cyan-300 text-center text-lg italic">"{topic}"</p>
                             </div>
@@ -325,7 +272,7 @@ export default function App() {
                     )}
                     
                     {/* Reset Button */}
-                    { (status === 'review_ready' || status === 'error' || status === 'topic_ready') && (
+                    { (status === 'review_ready' || status === 'error' ) && (
                          <div className="text-center pt-4">
                             <button onClick={handleReset} className="bg-gray-600 hover:bg-gray-500 text-white font-bold py-3 px-6 rounded-lg transition duration-300 ease-in-out">
                                 Start Over
